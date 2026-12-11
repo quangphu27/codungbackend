@@ -7,7 +7,7 @@ import re
 import unicodedata
 
 from app.extensions import get_db
-from app.middlewares.auth import teacher_required, admin_required
+from app.middlewares.auth import teacher_required
 from app.utils.helpers import serialize_doc, utc_now, to_object_id
 from app.services import studio_service
 
@@ -973,6 +973,7 @@ KIND_LABELS = {
     "quiz": "Đề kiểm tra",
     "pptx": "PowerPoint",
     "file": "Tài liệu",
+    "link": "Liên kết",
 }
 
 
@@ -1140,12 +1141,17 @@ def _merge_catalog_topics(db, rows: list, grade: str, subject: str) -> list:
 
 
 def _library_scope_filter(scope: str, teacher_id) -> dict | None:
-    """shared = admin upload & quản lý; personal = giáo viên duyệt từ Teacher Studio."""
+    """shared = dùng chung (mọi GV xem/tải); personal = kho cá nhân của GV."""
     scope = (scope or "").strip().lower()
     if scope == "shared":
         return {"$or": [
             {"library_scope": "shared"},
-            {"ai_source": "upload"},
+            {
+                "$and": [
+                    {"ai_source": {"$in": ["upload", "link"]}},
+                    {"library_scope": {"$nin": ["personal"]}},
+                ]
+            },
         ]}
     if scope == "personal":
         return {
@@ -1155,7 +1161,7 @@ def _library_scope_filter(scope: str, teacher_id) -> dict | None:
                 {
                     "$and": [
                         {"library_scope": {"$exists": False}},
-                        {"ai_source": {"$ne": "upload"}},
+                        {"ai_source": {"$nin": ["upload", "link"]}},
                     ],
                 },
             ],
@@ -1169,7 +1175,7 @@ def _item_library_scope(item: dict) -> str:
     if item.get("ai_source") == "upload":
         return "shared"
     content = item.get("content") if isinstance(item.get("content"), dict) else {}
-    if content.get("uploaded_by_admin"):
+    if content.get("uploaded_by_admin") or content.get("shared"):
         return "shared"
     return "personal"
 
@@ -1193,6 +1199,7 @@ def _library_kind_counts_group(field_expr) -> dict:
         "quiz": {"$sum": {"$cond": [{"$eq": ["$kind", "quiz"]}, 1, 0]}},
         "pptx": {"$sum": {"$cond": [{"$eq": ["$kind", "pptx"]}, 1, 0]}},
         "file": {"$sum": {"$cond": [{"$eq": ["$kind", "file"]}, 1, 0]}},
+        "link": {"$sum": {"$cond": [{"$eq": ["$kind", "link"]}, 1, 0]}},
     }
 
 
@@ -1225,6 +1232,7 @@ def _library_grades(db, extra_query: dict | None = None, scope_filter: dict | No
             "quiz": int(row.get("quiz") or 0),
             "pptx": int(row.get("pptx") or 0),
             "file": int(row.get("file") or 0),
+            "link": int(row.get("link") or 0),
         })
     rows.sort(key=lambda r: _grade_sort_key(r["name"]))
     rows = _merge_catalog_grades(db, rows)
@@ -1256,6 +1264,7 @@ def _library_subjects(db, extra_query: dict | None = None, *, grade: str = "", s
             "quiz": int(row.get("quiz") or 0),
             "pptx": int(row.get("pptx") or 0),
             "file": int(row.get("file") or 0),
+            "link": int(row.get("link") or 0),
         })
     rows.sort(key=lambda r: r["name"].lower())
     if grade:
@@ -1306,6 +1315,7 @@ def _library_topics(db, extra_query: dict | None = None, *, grade: str = "", sub
             "quiz": int(row.get("quiz") or 0),
             "pptx": int(row.get("pptx") or 0),
             "file": int(row.get("file") or 0),
+            "link": int(row.get("link") or 0),
         })
     rows.sort(key=lambda r: r["topic"].lower())
     if grade and subject:
@@ -1473,9 +1483,9 @@ def list_library():
 
 @studio_bp.route("/library/catalog", methods=["POST"])
 @jwt_required()
-@admin_required
+@teacher_required
 def library_catalog_create():
-    """Admin tạo khối lớp, môn học hoặc bài học (chủ đề) trong cây Kho học liệu."""
+    """Giáo viên / admin tạo bài học (chủ đề) trong cây Kho học liệu để gắn file."""
     data = request.get_json() or {}
     ctype = (data.get("type") or "").strip().lower()
     if ctype != "topic":
@@ -1651,6 +1661,99 @@ def _library_upload_error_message(exc: Exception) -> str:
     return "Không tải file lên được (lỗi máy chủ)."
 
 
+def _normalize_external_url(raw: str) -> str:
+    text = " ".join(str(raw or "").strip().split())
+    if not text:
+        raise ValueError("Thiếu liên kết")
+    if "://" not in text:
+        text = f"https://{text}"
+    from urllib.parse import urlparse
+
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Chỉ chấp nhận liên kết http/https")
+    if not parsed.netloc or "." not in parsed.netloc:
+        raise ValueError("Liên kết không hợp lệ")
+    if len(text) > 2000:
+        raise ValueError("Liên kết quá dài")
+    return text
+
+
+def _link_provider(url: str) -> str:
+    from urllib.parse import urlparse
+
+    host = (urlparse(url).netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if "drive.google.com" in host or "docs.google.com" in host or host.endswith("googleusercontent.com"):
+        return "Google Drive"
+    if "onedrive.live.com" in host or "1drv.ms" in host or "sharepoint.com" in host:
+        return "OneDrive"
+    if "dropbox.com" in host or "dropboxusercontent.com" in host:
+        return "Dropbox"
+    if "youtube.com" in host or "youtu.be" in host:
+        return "YouTube"
+    if "canva.com" in host:
+        return "Canva"
+    return host or "Liên kết"
+
+
+def _library_save_external_link(
+    db,
+    url_raw: str,
+    *,
+    grade: str,
+    subject: str,
+    topic: str,
+    description: str,
+    title_override: str,
+    teacher_id,
+    teacher_name: str,
+    library_scope: str = "shared",
+    is_admin: bool = False,
+) -> dict:
+    scope = "shared" if library_scope == "shared" else "personal"
+    url = _normalize_external_url(url_raw)
+    provider = _link_provider(url)
+    from urllib.parse import urlparse
+
+    host = urlparse(url).netloc
+    content = {
+        "external_url": url,
+        "link_host": host,
+        "provider": provider,
+        "uploaded_by_admin": bool(is_admin),
+        "shared": scope == "shared",
+    }
+    doc_title = (title_override or "").strip() or f"{provider} · {topic}"
+    now = utc_now()
+    doc = {
+        "kind": "link",
+        "title": doc_title,
+        "filename": "",
+        "topic": topic,
+        "grade": grade,
+        "subject": subject,
+        "description": description,
+        "language": "vi",
+        "ai_source": "link",
+        "library_scope": scope,
+        "status": "approved",
+        "teacher_id": teacher_id,
+        "teacher_name": teacher_name,
+        "content": content,
+        "external_url": url,
+        "file_url": url,
+        "approved_by": teacher_id,
+        "approved_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    result = db.library_items.insert_one(doc)
+    doc["_id"] = result.inserted_id
+    return _library_summary(doc)
+
+
 def _library_save_uploaded_file(
     db,
     upload,
@@ -1662,9 +1765,12 @@ def _library_save_uploaded_file(
     title_override: str,
     teacher_id,
     teacher_name: str,
+    library_scope: str = "shared",
+    is_admin: bool = False,
 ) -> dict:
     from app.services.cloudinary_service import upload_library_material
 
+    scope = "shared" if library_scope == "shared" else "personal"
     meta = upload_library_material(upload, "library")
     filename = meta.get("filename") or upload.filename
     file_url = meta.get("url")
@@ -1678,7 +1784,8 @@ def _library_save_uploaded_file(
         "mime": _guess_mime(filename),
         "public_id": meta.get("public_id"),
         "resource_type": meta.get("resource_type") or "raw",
-        "uploaded_by_admin": True,
+        "uploaded_by_admin": bool(is_admin),
+        "shared": scope == "shared",
     }
     doc_title = title_override or filename
     ext = os.path.splitext(filename)[1].lower().lstrip(".")
@@ -1694,7 +1801,7 @@ def _library_save_uploaded_file(
         "description": description,
         "language": "vi" if item_kind == "file" else "en+vi-notes",
         "ai_source": "upload",
-        "library_scope": "shared",
+        "library_scope": scope,
         "status": "approved",
         "teacher_id": teacher_id,
         "teacher_name": teacher_name,
@@ -1712,21 +1819,32 @@ def _library_save_uploaded_file(
 
 @studio_bp.route("/library/upload", methods=["POST"])
 @jwt_required()
-@admin_required
+@teacher_required
 def library_upload_material():
-    """Admin tải một hoặc nhiều tài liệu vào một bài học cụ thể trong Kho."""
+    """Giáo viên / admin tải một hoặc nhiều tài liệu lên Cloudinary (kho chung hoặc cá nhân)."""
     from flask import current_app
 
     db = get_db()
     teacher_id = to_object_id(get_jwt_identity())
+    claims = get_jwt()
+    role = claims.get("role", "teacher")
+    is_admin = role == "super_admin"
     user = db.users.find_one({"_id": teacher_id}) or {}
-    teacher_name = user.get("full_name") or user.get("name") or "Admin"
+    teacher_name = user.get("full_name") or user.get("name") or ("Admin" if is_admin else "Giáo viên")
 
     grade = _norm_grade(request.form.get("grade") or "")
     subject = _norm_subject(request.form.get("subject") or "")
     topic = (request.form.get("topic") or "").strip()
     title = (request.form.get("title") or "").strip()
     description = (request.form.get("description") or "").strip()
+    scope_raw = (request.form.get("library_scope") or request.form.get("scope") or "shared").strip().lower()
+    share_flag = (request.form.get("share") or request.form.get("shared") or "").strip().lower()
+    if share_flag in ("1", "true", "yes", "on"):
+        library_scope = "shared"
+    elif share_flag in ("0", "false", "no", "off"):
+        library_scope = "personal"
+    else:
+        library_scope = "shared" if scope_raw != "personal" else "personal"
 
     uploads = request.files.getlist("file")
     if not uploads:
@@ -1734,17 +1852,59 @@ def library_upload_material():
         uploads = [one] if one and one.filename else []
     uploads = [u for u in uploads if u and u.filename]
 
+    link_raw_list = request.form.getlist("external_url")
+    if not link_raw_list:
+        bulk = (request.form.get("external_urls") or "").strip()
+        if bulk:
+            link_raw_list = [line.strip() for line in re.split(r"[\n,;]+", bulk) if line.strip()]
+    # JSON body fallback (khi không dùng multipart)
+    if not uploads and not link_raw_list and request.is_json:
+        data = request.get_json(silent=True) or {}
+        grade = _norm_grade(data.get("grade") or grade)
+        subject = _norm_subject(data.get("subject") or subject)
+        topic = (data.get("topic") or topic or "").strip()
+        title = (data.get("title") or title or "").strip()
+        description = (data.get("description") or description or "").strip()
+        scope_raw = (data.get("library_scope") or data.get("scope") or scope_raw or "shared")
+        scope_raw = str(scope_raw).strip().lower()
+        share_flag = str(data.get("share") if data.get("share") is not None else data.get("shared") or "").strip().lower()
+        if share_flag in ("1", "true", "yes", "on"):
+            library_scope = "shared"
+        elif share_flag in ("0", "false", "no", "off"):
+            library_scope = "personal"
+        else:
+            library_scope = "shared" if scope_raw != "personal" else "personal"
+        one_url = (data.get("external_url") or "").strip()
+        many = data.get("external_urls") or []
+        if isinstance(many, str):
+            many = [line.strip() for line in re.split(r"[\n,;]+", many) if line.strip()]
+        link_raw_list = [u for u in ([one_url] if one_url else []) + list(many) if u]
+
+    # de-dupe links giữ thứ tự
+    seen_links = set()
+    link_urls = []
+    for raw in link_raw_list:
+        key = raw.strip()
+        if not key or key in seen_links:
+            continue
+        seen_links.add(key)
+        link_urls.append(key)
+
     if not grade or grade == "Khác":
         return jsonify({"message": "Chọn khối lớp (grade) cho bài học"}), 400
     if not subject or subject == "Khác":
         return jsonify({"message": "Chọn môn học (subject) cho bài học"}), 400
     if not topic:
         return jsonify({"message": "Chọn bài học / chủ đề (topic) để gắn tài liệu"}), 400
-    if not uploads:
-        return jsonify({"message": "Chọn ít nhất một file tài liệu để tải lên"}), 400
+    if not uploads and not link_urls:
+        return jsonify({"message": "Chọn file tải lên hoặc dán liên kết (Google Drive, …)"}), 400
     if len(uploads) > LIBRARY_UPLOAD_MAX_FILES:
         return jsonify({
             "message": f"Tối đa {LIBRARY_UPLOAD_MAX_FILES} file mỗi lần tải lên.",
+        }), 400
+    if len(link_urls) > LIBRARY_UPLOAD_MAX_FILES:
+        return jsonify({
+            "message": f"Tối đa {LIBRARY_UPLOAD_MAX_FILES} liên kết mỗi lần.",
         }), 400
 
     _ensure_library_catalog(
@@ -1758,40 +1918,65 @@ def library_upload_material():
 
     items: list[dict] = []
     errors: list[dict] = []
-    single = len(uploads) == 1
+    only_one_file = len(uploads) == 1 and not link_urls
+    only_one_link = len(link_urls) == 1 and not uploads
     for upload in uploads:
         fname = upload.filename or "file"
-        title_one = title if single else ""
+        title_one = title if only_one_file else ""
         try:
             items.append(_library_save_uploaded_file(
                 db, upload,
                 grade=grade, subject=subject, topic=topic,
                 description=description, title_override=title_one,
                 teacher_id=teacher_id, teacher_name=teacher_name,
+                library_scope=library_scope, is_admin=is_admin,
             ))
         except Exception as exc:
             current_app.logger.exception("library upload failed file=%s", fname)
             errors.append({"filename": fname, "message": _library_upload_error_message(exc)})
 
+    for raw_url in link_urls:
+        label = raw_url if len(raw_url) <= 80 else raw_url[:77] + "..."
+        title_one = title if only_one_link else ""
+        try:
+            items.append(_library_save_external_link(
+                db, raw_url,
+                grade=grade, subject=subject, topic=topic,
+                description=description, title_override=title_one,
+                teacher_id=teacher_id, teacher_name=teacher_name,
+                library_scope=library_scope, is_admin=is_admin,
+            ))
+        except Exception as exc:
+            current_app.logger.exception("library link failed url=%s", label)
+            errors.append({"filename": label, "message": _library_upload_error_message(exc)})
+
     if not items:
         detail = "; ".join(f"{e['filename']}: {e['message']}" for e in errors[:5])
         return jsonify({
-            "message": detail or "Không tải được file nào.",
+            "message": detail or "Không lưu được học liệu nào.",
             "errors": errors,
             "items": [],
         }), 400
 
     ok, fail = len(items), len(errors)
+    place = "kho chung" if library_scope == "shared" else "kho cá nhân"
+    n_files = sum(1 for x in items if x.get("kind") != "link")
+    n_links = sum(1 for x in items if x.get("kind") == "link")
     if fail:
-        msg = f"Đã tải {ok} file, {fail} file lỗi."
-    elif ok == 1:
-        kind = items[0].get("kind")
-        msg = "Đã tải PowerPoint vào kho chung" if kind == "pptx" else "Đã tải tài liệu vào kho chung"
+        msg = f"Đã lưu {ok} mục vào {place}, {fail} mục lỗi."
+    elif n_links and not n_files:
+        msg = f"Đã gắn {n_links} liên kết vào {place}." if n_links > 1 else f"Đã gắn liên kết vào {place}"
+    elif n_files and not n_links:
+        if n_files == 1:
+            kind = items[0].get("kind")
+            msg = f"Đã tải PowerPoint vào {place}" if kind == "pptx" else f"Đã tải tài liệu vào {place}"
+        else:
+            msg = f"Đã tải {n_files} file vào {place}."
     else:
-        msg = f"Đã tải {ok} file vào kho chung."
+        msg = f"Đã lưu {n_files} file và {n_links} liên kết vào {place}."
 
-    body = {"message": msg, "items": items, "errors": errors}
-    if single and items:
+    body = {"message": msg, "items": items, "errors": errors, "library_scope": library_scope}
+    if ok == 1 and items:
         body["item"] = items[0]
     return jsonify(body), 201
 
@@ -1818,6 +2003,21 @@ def library_download(item_id):
     content = item.get("content") or {}
     kind = item.get("kind")
     from app.services.studio_files import fetch_bytes, fetch_studio_file_bytes
+
+    if kind == "link":
+        url = (
+            (content.get("external_url") if isinstance(content, dict) else None)
+            or item.get("external_url")
+            or item.get("file_url")
+        )
+        if not url:
+            return jsonify({"message": "Liên kết không hợp lệ"}), 404
+        return jsonify({
+            "kind": "link",
+            "external_url": url,
+            "provider": (content.get("provider") if isinstance(content, dict) else None),
+            "message": "Mở liên kết ngoài",
+        })
 
     if kind == "file":
         cached_url_val = (content.get("file_url") if isinstance(content, dict) else None) or item.get("file_url")
@@ -1872,10 +2072,10 @@ def library_delete(item_id):
         return jsonify({"message": "Không tìm thấy học liệu"}), 404
     scope = _item_library_scope(item)
     owner = item.get("teacher_id")
-    if scope == "shared":
-        if role != "super_admin":
-            return jsonify({"message": "Chỉ admin mới được xóa học liệu kho chung"}), 403
-    elif role != "super_admin" and str(owner) != str(teacher_id):
+    is_owner = owner is not None and str(owner) == str(teacher_id)
+    if role != "super_admin" and not is_owner:
+        if scope == "shared":
+            return jsonify({"message": "Chỉ người tải lên hoặc admin mới được xóa học liệu dùng chung"}), 403
         return jsonify({"message": "Chỉ người đăng hoặc admin mới được xóa kho cá nhân"}), 403
     db.library_items.delete_one({"_id": item["_id"]})
     return jsonify({"message": "Đã xóa khỏi Kho học liệu"})

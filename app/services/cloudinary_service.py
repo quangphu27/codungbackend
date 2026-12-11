@@ -146,7 +146,7 @@ _LIBRARY_EXT = (
 
 
 def upload_library_material(file: FileStorage, folder: str = "library"):
-    """Tài liệu admin tải lên Kho học liệu (raw trên Cloudinary)."""
+    """Tài liệu GV/admin tải lên Kho học liệu (raw/image trên Cloudinary)."""
     if not file or not file.filename:
         raise ValueError("Thiếu file")
     name = (file.filename or "").lower()
