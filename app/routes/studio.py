@@ -853,6 +853,26 @@ def list_drafts():
     return jsonify(serialize_doc(items))
 
 
+@studio_bp.route("/drafts/<draft_id>", methods=["DELETE"])
+@jwt_required()
+@teacher_required
+def delete_draft(draft_id):
+    db = get_db()
+    user_id = to_object_id(get_jwt_identity())
+    role = get_jwt().get("role", "teacher")
+    draft_oid = to_object_id(draft_id)
+    if not draft_oid:
+        return jsonify({"message": "ID bản nháp không hợp lệ"}), 400
+    draft = db.studio_drafts.find_one({"_id": draft_oid})
+    if not draft:
+        return jsonify({"message": "Không tìm thấy bản nháp"}), 404
+    owner = draft.get("teacher_id")
+    if role != "super_admin" and str(owner) != str(user_id):
+        return jsonify({"message": "Chỉ được xóa bản nháp của bạn"}), 403
+    db.studio_drafts.delete_one({"_id": draft_oid})
+    return jsonify({"message": "Đã xóa bản nháp"})
+
+
 @studio_bp.route("/attach-quiz", methods=["POST"])
 @jwt_required()
 @teacher_required
