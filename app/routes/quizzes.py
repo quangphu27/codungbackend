@@ -1,9 +1,11 @@
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 import random
+import re
 from app.extensions import get_db, limiter
 from app.utils.helpers import serialize_doc, utc_now, to_object_id
-from app.middlewares.auth import teacher_required
+from app.middlewares.auth import teacher_required, student_only_required
+from app.routes.work import student_lesson_ids
 
 quizzes_bp = Blueprint("quizzes", __name__)
 
@@ -277,6 +279,99 @@ def _public_quiz_payload(quiz, questions):
     data["questions_count"] = len(qs)
     data["guest_entry"] = True
     return data
+
+
+def _quiz_shareable_filter():
+    return {"$or": [{"share_enabled": {"$ne": False}}, {"share_enabled": {"$exists": False}}]}
+
+
+@quizzes_bp.route("/catalog", methods=["GET"])
+@jwt_required()
+@student_only_required
+def student_quiz_catalog():
+    """Đề học sinh được luyện: đề Studio độc lập + đề gắn bài học đã xuất bản."""
+    db = get_db()
+    user_id = to_object_id(get_jwt_identity())
+    page = max(int(request.args.get("page", 1)), 1)
+    limit = min(max(int(request.args.get("limit", 20)), 1), 50)
+    skip = (page - 1) * limit
+    search = (request.args.get("search") or "").strip()
+
+    lesson_oids = student_lesson_ids(db, user_id)
+    published_lessons = {}
+    if lesson_oids:
+        for les in db.lessons.find(
+            {"_id": {"$in": lesson_oids}, "status": "published"},
+            {"title": 1, "grade": 1, "subject": 1},
+        ):
+            published_lessons[les["_id"]] = les
+
+    published_ids = list(published_lessons.keys())
+    visibility = [{"standalone": True}]
+    if published_ids:
+        visibility.append({"lesson_id": {"$in": published_ids}})
+
+    query = {"$and": [_quiz_shareable_filter(), {"$or": visibility}]}
+    if search:
+        pattern = {"$regex": re.escape(search), "$options": "i"}
+        query["$and"].append({"$or": [{"title": pattern}, {"topic": pattern}, {"subject": pattern}]})
+
+    total = db.quizzes.count_documents(query)
+    quizzes = list(
+        db.quizzes.find(query).sort([("updated_at", -1), ("created_at", -1)]).skip(skip).limit(limit)
+    )
+
+    quiz_oids = [q["_id"] for q in quizzes]
+    counts = {}
+    if quiz_oids:
+        for row in db.questions.aggregate([
+            {"$match": {"quiz_id": {"$in": quiz_oids}}},
+            {"$group": {"_id": "$quiz_id", "n": {"$sum": 1}}},
+        ]):
+            counts[row["_id"]] = int(row["n"])
+
+    attempts_by_quiz = {}
+    if quiz_oids:
+        for att in db.attempts.find(
+            {"student_id": user_id, "quiz_id": {"$in": quiz_oids}},
+            {"quiz_id": 1, "score": 1},
+        ).sort("created_at", -1):
+            qid = att["quiz_id"]
+            if qid not in attempts_by_quiz:
+                attempts_by_quiz[qid] = {"attempts": 0, "best_score": None, "last_score": None}
+            bucket = attempts_by_quiz[qid]
+            bucket["attempts"] += 1
+            score = att.get("score")
+            if bucket["last_score"] is None:
+                bucket["last_score"] = score
+            if score is not None and (bucket["best_score"] is None or score > bucket["best_score"]):
+                bucket["best_score"] = score
+
+    data = []
+    for q in quizzes:
+        qid = q["_id"]
+        les = published_lessons.get(q.get("lesson_id")) if q.get("lesson_id") else None
+        meta = attempts_by_quiz.get(qid, {})
+        item = serialize_doc(q)
+        item.pop("teacher_id", None)
+        item["questions_count"] = counts.get(qid, item.get("questions_count") or 0)
+        item["source_type"] = "standalone" if q.get("standalone") else ("lesson" if q.get("lesson_id") else "other")
+        item["lesson_title"] = les.get("title") if les else None
+        if les and not item.get("grade"):
+            item["grade"] = les.get("grade")
+        if les and not item.get("subject"):
+            item["subject"] = les.get("subject")
+        item["student_attempts"] = meta.get("attempts", 0)
+        item["student_best_score"] = meta.get("best_score")
+        item["student_last_score"] = meta.get("last_score")
+        data.append(item)
+
+    return jsonify({
+        "data": data,
+        "total": total,
+        "page": page,
+        "pages": (total + limit - 1) // limit if total else 0,
+    })
 
 
 @quizzes_bp.route("/", methods=["GET"])
