@@ -296,6 +296,7 @@ def explain_vocab():
     data = request.get_json() or {}
     db = get_db()
     word = data.get("word", "").strip().lower()
+    field = (data.get("field") or data.get("subject") or "").strip()
     # Ưu tiên giải thích tùy chỉnh từ giáo viên
     custom = db.settings.find_one({"key": f"vocab_explanation_{word}"})
     # Tra database từ vựng
@@ -307,6 +308,7 @@ def explain_vocab():
         word,
         custom.get("value") if custom else "",
         vocab_doc=serialize_doc(vocab_doc) if vocab_doc else None,
+        field=field,
     )
     return jsonify(result)
 
@@ -379,11 +381,13 @@ def chat():
         vocab_doc = serialize_doc(raw) if raw else None
 
     if mode == "vocab":
+        field = (data.get("field") or data.get("subject") or "").strip()
         custom = db.settings.find_one({"key": f"vocab_explanation_{text_input.lower()}"})
         result = explain_vocabulary(
             text_input,
             custom.get("value") if custom else "",
             vocab_doc=vocab_doc,
+            field=field,
         )
         return jsonify({"answer": result.get("explanation", ""), "source": result.get("source")})
 
@@ -395,7 +399,7 @@ def chat():
         result = generate_examples(text_input, vocab_doc=vocab_doc)
         return jsonify(result)
 
-    else:  # ask
+    else:  # ask — tra cứu kiến thức môn học
         result = ai_ask(text_input, data.get("context", ""))
         return jsonify(result)
 

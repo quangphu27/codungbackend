@@ -14,6 +14,34 @@ SECTION_TYPES = [
     "interactive", "practice", "reflection", "quiz",
 ]
 
+DEFAULT_CURRICULUM_GRADE = "Lớp 10"
+DEFAULT_CURRICULUM_SUBJECT = "Hoạt động trải nghiệm, hướng nghiệp"
+
+
+def _ensure_lesson_curriculum_fields(db, teacher_id=None):
+    """Gắn khối/môn GDPT cho bài học thiếu — mặc định Lớp 10 / HĐTN."""
+    missing = {
+        "$or": [
+            {"grade": {"$exists": False}},
+            {"grade": None},
+            {"grade": ""},
+            {"subject": {"$exists": False}},
+            {"subject": None},
+            {"subject": ""},
+        ]
+    }
+    query = {"$and": [{"teacher_id": teacher_id}, missing]} if teacher_id else missing
+    db.lessons.update_many(
+        query,
+        {
+            "$set": {
+                "grade": DEFAULT_CURRICULUM_GRADE,
+                "subject": DEFAULT_CURRICULUM_SUBJECT,
+                "updated_at": utc_now(),
+            }
+        },
+    )
+
 
 def _can_manage_lesson(lesson, user_id, role):
     if role == "super_admin":
@@ -47,9 +75,12 @@ def _delete_lesson_related(db, lesson_oid):
 @lessons_bp.route("/", methods=["GET"])
 def list_lessons():
     db = get_db()
+    _ensure_lesson_curriculum_fields(db)
     class_id = request.args.get("class_id")
     subject_id = request.args.get("subject_id")
     teacher_id = request.args.get("teacher_id")
+    grade = (request.args.get("grade") or "").strip()
+    subject = (request.args.get("subject") or "").strip()
     featured = request.args.get("featured")
     status = request.args.get("status", "published")
     page = int(request.args.get("page", 1))
@@ -65,6 +96,10 @@ def list_lessons():
         query["subject_id"] = to_object_id(subject_id)
     if teacher_id:
         query["teacher_id"] = to_object_id(teacher_id)
+    if grade:
+        query["grade"] = grade
+    if subject:
+        query["subject"] = subject
     if featured:
         query["featured"] = True
 
@@ -86,7 +121,16 @@ def list_lessons():
 def my_lessons():
     db = get_db()
     teacher_id = to_object_id(get_jwt_identity())
-    lessons = list(db.lessons.find({"teacher_id": teacher_id}).sort("order", 1))
+    # Đưa bài học cũ (chưa có khối/môn) vào Lớp 10 → Hoạt động trải nghiệm
+    _ensure_lesson_curriculum_fields(db)
+    grade = (request.args.get("grade") or "").strip()
+    subject = (request.args.get("subject") or "").strip()
+    query = {"teacher_id": teacher_id}
+    if grade:
+        query["grade"] = grade
+    if subject:
+        query["subject"] = subject
+    lessons = list(db.lessons.find(query).sort("order", 1))
     return jsonify(serialize_doc(lessons))
 
 
@@ -196,11 +240,18 @@ def create_lesson():
     data = request.get_json() or {}
     db = get_db()
 
+    grade = (data.get("grade") or "").strip() or DEFAULT_CURRICULUM_GRADE
+    subject = (data.get("subject") or "").strip() or DEFAULT_CURRICULUM_SUBJECT
+    class_raw = data.get("class_id")
+    subject_id_raw = data.get("subject_id")
+
     lesson = {
         "title": data.get("title", ""),
         "description": data.get("description", ""),
-        "class_id": to_object_id(data.get("class_id")),
-        "subject_id": to_object_id(data.get("subject_id")),
+        "grade": grade,
+        "subject": subject,
+        "class_id": to_object_id(class_raw) if class_raw else None,
+        "subject_id": to_object_id(subject_id_raw) if subject_id_raw else None,
         "teacher_id": to_object_id(get_jwt_identity()),
         "thumbnail": data.get("thumbnail"),
         "order": int(data.get("order", 0)),
@@ -245,8 +296,17 @@ def update_lesson(lesson_id):
         return jsonify({"message": "Không có quyền chỉnh sửa bài học này"}), 403
 
     update = {k: v for k, v in data.items() if k in (
-        "title", "description", "order", "status", "featured", "duration_minutes", "thumbnail"
+        "title", "description", "order", "status", "featured", "duration_minutes", "thumbnail",
+        "grade", "subject",
     )}
+    if "grade" in update:
+        update["grade"] = (update.get("grade") or "").strip() or DEFAULT_CURRICULUM_GRADE
+    if "subject" in update:
+        update["subject"] = (update.get("subject") or "").strip() or DEFAULT_CURRICULUM_SUBJECT
+    if "class_id" in data:
+        update["class_id"] = to_object_id(data.get("class_id")) if data.get("class_id") else None
+    if "subject_id" in data:
+        update["subject_id"] = to_object_id(data.get("subject_id")) if data.get("subject_id") else None
     update["updated_at"] = utc_now()
 
     db.lessons.update_one({"_id": lesson_oid}, {"$set": update})

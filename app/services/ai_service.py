@@ -340,80 +340,94 @@ def _call_ai(
 # ──────────────────────────────────────────────
 
 def ask_question(question: str, context: str = "") -> dict:
-    """Trả lời câu hỏi tiếng Anh."""
-    # 1. Thử local KB trước
-    try:
-        from app.services.local_ai_service import ask_question_local
-        local = ask_question_local(question)
-        if local:
-            return local
-    except Exception:
-        pass
+    """Trả lời câu hỏi / tra cứu kiến thức môn học (Gemini ưu tiên)."""
+    # 1. Thử local KB trước (chỉ khi không có ngữ cảnh môn chuyên sâu)
+    if not (context or "").strip():
+        try:
+            from app.services.local_ai_service import ask_question_local
+            local = ask_question_local(question)
+            if local:
+                return local
+        except Exception:
+            pass
 
-    # 2. Gọi AI
+    # 2. Gọi AI (Gemini / OpenAI)
     system = (
-        "Bạn là trợ lý học tiếng Anh thông minh cho học sinh Việt Nam (lớp 9-12). "
-        "Trả lời bằng tiếng Việt, rõ ràng, có cấu trúc (dùng markdown: **bold**, bullet points, code block). "
-        "Nếu là ngữ pháp: nêu cấu trúc, cách dùng, ví dụ cụ thể. "
-        "Nếu là từ vựng: giải thích nghĩa, IPA, ví dụ. "
-        "Giữ câu trả lời súc tích, không quá 400 từ."
+        "Bạn là trợ lý AI hỗ trợ giáo viên và học sinh dạy–học các môn bằng tiếng Anh "
+        "(EMI/CLIL) theo chương trình GDPT 2018. "
+        "Trả lời bằng tiếng Việt, rõ ràng, có cấu trúc markdown (**bold**, bullet, heading). "
+        "Khi hỏi kiến thức môn học: giải thích khái niệm, thuật ngữ tiếng Anh kèm nghĩa Việt, "
+        "ví dụ ngắn, và gợi ý cách giảng bằng tiếng Anh nếu phù hợp. "
+        "Giữ câu trả lời súc tích, không quá 500 từ."
     )
     user_content = f"Ngữ cảnh: {context}\n\nCâu hỏi: {question}" if context else question
-    
-    text, source = _call_ai(user_content, system, 800)
+
+    text, source = _call_ai(user_content, system, 900)
     if text:
         return {"answer": text, "source": source}
-    
+
     return {
         "answer": (
-            "Xin lỗi, tôi chưa tìm thấy câu trả lời trong cơ sở dữ liệu.\n\n"
-            "Hãy thử hỏi về:\n"
-            "- Ngữ pháp: *thì hiện tại đơn, câu điều kiện, câu bị động...*\n"
-            "- Từ vựng: nhập từ vào tab **Giải thích từ vựng**\n"
-            "- Dịch thuật: nhập văn bản vào tab **Dịch thuật**"
+            "Xin lỗi, chưa có câu trả lời từ AI. Hãy kiểm tra Gemini API key trong Cài đặt AI, "
+            "hoặc thử hỏi lại với môn học / chủ đề cụ thể hơn."
         ),
         "source": "local_kb",
     }
 
 
-def explain_vocabulary(word: str, custom_explanation: str = "", vocab_doc: dict = None) -> dict:
-    """Giải thích từ vựng."""
+def explain_vocabulary(word: str, custom_explanation: str = "", vocab_doc: dict = None, field: str = "") -> dict:
+    """Giải thích từ vựng / thuật ngữ chuyên ngành."""
     # 1. Giải thích tùy chỉnh từ giáo viên
     if custom_explanation:
         return {"explanation": custom_explanation, "source": "teacher"}
-    
-    # 2. Tra cứu database
-    try:
-        from app.services.local_ai_service import explain_vocabulary_local
-        result = explain_vocabulary_local(word, vocab_doc)
-        if result:
-            return result
-    except Exception:
-        pass
-    
+
+    # 2. Tra cứu database (bỏ qua nếu đang tra chuyên ngành — ưu tiên Gemini)
+    if not (field or "").strip():
+        try:
+            from app.services.local_ai_service import explain_vocabulary_local
+            result = explain_vocabulary_local(word, vocab_doc)
+            if result:
+                return result
+        except Exception:
+            pass
+
     # 3. Gọi AI
+    field_label = (field or "").strip()
     system = (
-        "Bạn là từ điển tiếng Anh thông minh cho học sinh Việt Nam. "
-        "Giải thích từ vựng theo định dạng markdown rõ ràng."
+        "Bạn là từ điển tiếng Anh chuyên ngành cho giáo viên và học sinh Việt Nam "
+        "(dạy môn bằng tiếng Anh). Giải thích rõ ràng bằng markdown."
     )
-    prompt = (
-        f"Giải thích từ tiếng Anh: **{word}**\n\n"
-        "Trình bày theo thứ tự:\n"
-        "1. Phiên âm IPA\n"
-        "2. Loại từ (noun/verb/adj/adv...)\n"
-        "3. Nghĩa tiếng Việt (các nghĩa phổ biến)\n"
-        "4. 3 câu ví dụ (kèm dịch tiếng Việt)\n"
-        "5. Từ đồng nghĩa / trái nghĩa\n"
-        "6. Collocations phổ biến (nếu có)\n"
-        "Trả lời bằng tiếng Việt, dùng markdown."
-    )
-    
-    text, source = _call_ai(prompt, system, 700)
+    if field_label:
+        prompt = (
+            f"Tra cứu thuật ngữ chuyên ngành trong lĩnh vực **{field_label}**: **{word}**\n\n"
+            "Trình bày theo thứ tự:\n"
+            "1. Phiên âm IPA (nếu có)\n"
+            "2. Loại từ / dạng thuật ngữ\n"
+            "3. Nghĩa tiếng Việt trong ngữ cảnh chuyên ngành\n"
+            "4. Định nghĩa tiếng Anh ngắn (định hướng giảng dạy EMI)\n"
+            "5. 2–3 câu ví dụ dùng trong bài học (kèm dịch Việt)\n"
+            "6. Thuật ngữ liên quan / collocations\n"
+            "Trả lời bằng tiếng Việt, dùng markdown."
+        )
+    else:
+        prompt = (
+            f"Giải thích từ tiếng Anh: **{word}**\n\n"
+            "Trình bày theo thứ tự:\n"
+            "1. Phiên âm IPA\n"
+            "2. Loại từ (noun/verb/adj/adv...)\n"
+            "3. Nghĩa tiếng Việt (các nghĩa phổ biến)\n"
+            "4. 3 câu ví dụ (kèm dịch tiếng Việt)\n"
+            "5. Từ đồng nghĩa / trái nghĩa\n"
+            "6. Collocations phổ biến (nếu có)\n"
+            "Trả lời bằng tiếng Việt, dùng markdown."
+        )
+
+    text, source = _call_ai(prompt, system, 800)
     if text:
         return {"explanation": text, "source": source}
-    
+
     return {
-        "explanation": f"Không tìm thấy thông tin về từ **'{word}'**. Hãy kiểm tra chính tả và thử lại!",
+        "explanation": f"Không tìm thấy thông tin về **'{word}'**. Kiểm tra Gemini API key hoặc chính tả rồi thử lại.",
         "source": "local_kb",
     }
 
