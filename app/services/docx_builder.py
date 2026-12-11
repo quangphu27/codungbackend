@@ -220,10 +220,150 @@ def _procedure_rows(lesson: dict) -> list[list[str]]:
 
 
 def _is_clil_lesson(lesson: dict) -> bool:
-    return (
-        (lesson or {}).get("lesson_format") == "edubridge_clil"
-        or isinstance((lesson or {}).get("activities"), list)
+    fmt = (lesson or {}).get("lesson_format")
+    if fmt == "cv5512":
+        return False
+    return fmt == "edubridge_clil"
+
+
+def _is_cv5512_lesson(lesson: dict) -> bool:
+    fmt = (lesson or {}).get("lesson_format")
+    if fmt == "cv5512":
+        return True
+    acts = (lesson or {}).get("activities") or []
+    if acts and isinstance(acts[0], dict) and (acts[0].get("steps") or acts[0].get("product") is not None):
+        return fmt != "edubridge_clil"
+    return False
+
+
+def _build_cv5512_docx_bytes(lesson: dict) -> bytes:
+    """Kế hoạch bài dạy theo Phụ lục IV — Công văn 5512/BGDĐT-GDTrH."""
+    from docx import Document
+    from docx.shared import Cm
+    from docx.enum.text import WD_LINE_SPACING
+
+    doc = Document()
+    section = doc.sections[0]
+    section.page_width = Cm(21)
+    section.page_height = Cm(29.7)
+    section.left_margin = Cm(2.5)
+    section.right_margin = Cm(2)
+    section.top_margin = Cm(2)
+    section.bottom_margin = Cm(2)
+
+    school = (lesson.get("school") or "").strip() or "…………………………"
+    teacher = (lesson.get("teacher_name") or "").strip() or "………………………"
+    department = (lesson.get("department") or "").strip() or "………………………………"
+    title = (lesson.get("title_vi") or lesson.get("topic") or "………………………………………………………").strip()
+    subject = (lesson.get("subject") or "").strip() or "…………………………"
+    grade = (lesson.get("grade") or "").strip() or "…………"
+    try:
+        periods = max(1, min(int(lesson.get("periods") or 1), 10))
+    except (TypeError, ValueError):
+        periods = 1
+
+    def _line(text, *, size=13, bold=False, italic=False, align="left", space_after=4, space_before=0):
+        p = _add_para(
+            doc, text, size=size, bold=bold, italic=italic, color=None,
+            align=align, space_before=space_before, space_after=space_after,
+        )
+        try:
+            p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.ONE_POINT_FIVE
+        except Exception:
+            pass
+        return p
+
+    _line(f"Trường: {school}              Họ và tên giáo viên: {teacher}", size=13)
+    _line(f"Tổ: {department}", size=13)
+    _line("KẾ HOẠCH BÀI DẠY", size=16, bold=True, align="center", space_before=8, space_after=2)
+    _line(
+        "Theo Phụ lục IV, Công văn số 5512/BGDĐT-GDTrH ngày 18/12/2020",
+        size=11, italic=True, align="center", space_after=10,
     )
+    _line(f"TÊN BÀI DẠY: {title}", size=13, bold=True, space_after=4)
+    _line(f"Môn học/Hoạt động giáo dục: {subject}    Lớp: {grade}", size=13)
+    _line(f"Thời gian thực hiện: {periods} tiết", size=13, space_after=10)
+
+    _line("I. Mục tiêu", size=14, bold=True, space_before=6, space_after=6)
+    obj = lesson.get("objectives") if isinstance(lesson.get("objectives"), dict) else {}
+    for label, key in (
+        ("1. Về kiến thức", "knowledge"),
+        ("2. Về năng lực", "competences"),
+        ("3. Về phẩm chất", "qualities"),
+    ):
+        _line(label, size=13, bold=True, space_before=4, space_after=2)
+        items = obj.get(key) or []
+        if isinstance(items, str):
+            items = [items]
+        if items:
+            for it in items:
+                _line(f"- {it}", size=13, space_after=2)
+        else:
+            _line("……………………………………………", size=13)
+
+    _line("II. Thiết bị dạy học và học liệu", size=14, bold=True, space_before=10, space_after=6)
+    mats_text = (lesson.get("materials_text") or "").strip()
+    mats = lesson.get("materials") or []
+    if mats_text:
+        _line(mats_text, size=13, align="justify", space_after=4)
+    elif isinstance(mats, list) and mats:
+        for m in mats:
+            _line(f"- {m}", size=13, space_after=2)
+    else:
+        _line("……………………………………………………………………………………", size=13)
+
+    _line("III. Tiến trình dạy học", size=14, bold=True, space_before=10, space_after=8)
+    activities = [a for a in (lesson.get("activities") or []) if isinstance(a, dict)]
+    if not activities:
+        # fallback từ sections nếu thiếu
+        for sec in lesson.get("sections") or []:
+            if isinstance(sec, dict):
+                activities.append({
+                    "stage": sec.get("heading_vi") or "Hoạt động",
+                    "name": sec.get("heading_en") or "",
+                    "objectives": "",
+                    "content": sec.get("content_vi") or "",
+                    "product": sec.get("expected_product") or "",
+                    "steps": {
+                        "assign": "",
+                        "perform": "",
+                        "report": "",
+                        "conclude": "",
+                    },
+                })
+
+    step_labels = (
+        ("assign", "Bước 1. Chuyển giao nhiệm vụ"),
+        ("perform", "Bước 2. Thực hiện nhiệm vụ"),
+        ("report", "Bước 3. Báo cáo, thảo luận"),
+        ("conclude", "Bước 4. Kết luận, nhận định"),
+    )
+    for act in activities:
+        stage = (act.get("stage") or "Hoạt động").strip()
+        name = (act.get("name") or "").strip()
+        _line(stage, size=13, bold=True, space_before=8, space_after=4)
+        if name:
+            _line(f"Tên hoạt động: {name}", size=13, space_after=4)
+        _line("a) Mục tiêu", size=13, bold=True, space_after=2)
+        _line(act.get("objectives") or "……………………………………………", size=13, align="justify", space_after=4)
+        _line("b) Nội dung", size=13, bold=True, space_after=2)
+        _line(act.get("content") or "……………………………………………", size=13, align="justify", space_after=4)
+        _line("c) Sản phẩm", size=13, bold=True, space_after=2)
+        _line(act.get("product") or "……………………………………………", size=13, align="justify", space_after=4)
+        _line("d) Tổ chức thực hiện", size=13, bold=True, space_after=4)
+        steps = act.get("steps") if isinstance(act.get("steps"), dict) else {}
+        for key, label in step_labels:
+            _line(label, size=13, bold=True, space_before=2, space_after=2)
+            _line(steps.get(key) or "……………………………………………………………………………………", size=13, align="justify", space_after=4)
+
+    _line("", space_after=8)
+    _line(
+        "— EduBridge · Kế hoạch bài dạy theo Công văn 5512 —",
+        size=9, italic=True, align="center", space_before=12,
+    )
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
 
 
 def _build_edubridge_clil_docx_bytes(lesson: dict) -> bytes:
@@ -471,7 +611,157 @@ def _build_edubridge_clil_docx_bytes(lesson: dict) -> bytes:
     return buf.getvalue()
 
 
+def build_lesson_preview_html(lesson: dict) -> str:
+    """HTML xem giáo án trên web — cùng bố cục mẫu Công văn 5512 / Word export."""
+    import html as html_mod
+
+    def esc(v) -> str:
+        return html_mod.escape(str(v or "").strip())
+
+    def nl(v) -> str:
+        return esc(v).replace("\n", "<br/>")
+
+    def bullets(items) -> str:
+        rows = []
+        for it in items or []:
+            t = str(it or "").strip()
+            if t:
+                rows.append(f"<li>{esc(t)}</li>")
+        return f"<ul>{''.join(rows)}</ul>" if rows else "<p class='muted'>……………………………………………</p>"
+
+    school = (lesson.get("school") or "").strip() or "…………………………"
+    teacher = (lesson.get("teacher_name") or "").strip() or "………………………"
+    department = (lesson.get("department") or "").strip() or "………………………………"
+    title = (lesson.get("title_vi") or lesson.get("topic") or "………………………………………………………").strip()
+    subject = (lesson.get("subject") or "").strip() or "…………………………"
+    grade = (lesson.get("grade") or "").strip() or "…………"
+    try:
+        periods = max(1, min(int(lesson.get("periods") or 1), 10))
+    except (TypeError, ValueError):
+        periods = 1
+
+    obj = lesson.get("objectives") if isinstance(lesson.get("objectives"), dict) else {}
+    knowledge = obj.get("knowledge") or lesson.get("objectives_vi") or []
+    competences = obj.get("competences") or obj.get("competencies") or []
+    qualities = obj.get("qualities") or obj.get("personal_qualities") or []
+
+    mats_text = (lesson.get("materials_text") or "").strip()
+    mats = lesson.get("materials") or []
+    if mats_text:
+        mats_html = f"<p>{nl(mats_text)}</p>"
+    elif isinstance(mats, list) and mats:
+        mats_html = bullets(mats)
+    else:
+        mats_html = "<p class='muted'>……………………………………………………………………………………</p>"
+
+    activities = [a for a in (lesson.get("activities") or []) if isinstance(a, dict)]
+    if not activities:
+        for sec in lesson.get("sections") or []:
+            if isinstance(sec, dict):
+                activities.append({
+                    "stage": sec.get("heading_vi") or "Hoạt động",
+                    "name": sec.get("heading_en") or "",
+                    "objectives": "",
+                    "content": sec.get("content_vi") or "",
+                    "product": sec.get("expected_product") or "",
+                    "steps": {},
+                })
+
+    step_labels = (
+        ("assign", "Bước 1. Chuyển giao nhiệm vụ"),
+        ("perform", "Bước 2. Thực hiện nhiệm vụ"),
+        ("report", "Bước 3. Báo cáo, thảo luận"),
+        ("conclude", "Bước 4. Kết luận, nhận định"),
+    )
+    act_parts = []
+    for act in activities:
+        stage = esc(act.get("stage") or "Hoạt động")
+        name = esc(act.get("name") or "")
+        steps = act.get("steps") if isinstance(act.get("steps"), dict) else {}
+        step_html = []
+        for key, label in step_labels:
+            step_html.append(
+                f"<p class='step-label'>{esc(label)}</p>"
+                f"<p>{nl(steps.get(key) or '……………………………………………………………………………………')}</p>"
+            )
+        act_parts.append(
+            f"<section class='activity'>"
+            f"<h3>{stage}</h3>"
+            f"{f'<p><strong>Tên hoạt động:</strong> {name}</p>' if name else ''}"
+            f"<p class='label'>a) Mục tiêu</p><p>{nl(act.get('objectives') or '……………………………………………')}</p>"
+            f"<p class='label'>b) Nội dung</p><p>{nl(act.get('content') or '……………………………………………')}</p>"
+            f"<p class='label'>c) Sản phẩm</p><p>{nl(act.get('product') or '……………………………………………')}</p>"
+            f"<p class='label'>d) Tổ chức thực hiện</p>"
+            f"{''.join(step_html)}"
+            f"</section>"
+        )
+
+    css = """
+    :root { color-scheme: light; }
+    body { margin: 0; background: #e8ecf1; font-family: "Times New Roman", Times, serif; }
+    .page {
+      max-width: 794px; margin: 16px auto; background: #fff; color: #111;
+      padding: 48px 56px 56px; box-shadow: 0 8px 28px rgba(15,39,68,.12);
+      line-height: 1.55; font-size: 15px;
+    }
+    h1 { text-align: center; font-size: 20px; margin: 12px 0 4px; letter-spacing: .02em; }
+    .sub { text-align: center; font-style: italic; font-size: 12.5px; margin: 0 0 18px; color: #333; }
+    h2 { font-size: 16px; margin: 22px 0 10px; }
+    h3 { font-size: 15px; margin: 18px 0 8px; }
+    .meta { margin: 0 0 6px; }
+    .label, .step-label { font-weight: 700; margin: 10px 0 4px; }
+    .muted { color: #777; }
+    ul { margin: 4px 0 8px 1.2em; padding: 0; }
+    li { margin: 2px 0; }
+    .activity { margin-bottom: 8px; }
+    .foot { text-align: center; font-size: 11px; font-style: italic; color: #888; margin-top: 28px; }
+    @media print {
+      body { background: #fff; }
+      .page { box-shadow: none; margin: 0; max-width: none; }
+    }
+    """
+    return f"""<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>{esc(title)} — Kế hoạch bài dạy</title>
+<style>{css}</style>
+</head>
+<body>
+<article class="page">
+  <p class="meta">Trường: {esc(school)} &nbsp;&nbsp;&nbsp; Họ và tên giáo viên: {esc(teacher)}</p>
+  <p class="meta">Tổ: {esc(department)}</p>
+  <h1>KẾ HOẠCH BÀI DẠY</h1>
+  <p class="sub">Theo Phụ lục IV, Công văn số 5512/BGDĐT-GDTrH ngày 18/12/2020</p>
+  <p class="meta"><strong>TÊN BÀI DẠY:</strong> {esc(title)}</p>
+  <p class="meta">Môn học/Hoạt động giáo dục: {esc(subject)} &nbsp;&nbsp; Lớp: {esc(grade)}</p>
+  <p class="meta">Thời gian thực hiện: {periods} tiết</p>
+
+  <h2>I. Mục tiêu</h2>
+  <p class="label">1. Về kiến thức</p>
+  {bullets(knowledge)}
+  <p class="label">2. Về năng lực</p>
+  {bullets(competences)}
+  <p class="label">3. Về phẩm chất</p>
+  {bullets(qualities)}
+
+  <h2>II. Thiết bị dạy học và học liệu</h2>
+  {mats_html}
+
+  <h2>III. Tiến trình dạy học</h2>
+  {''.join(act_parts) or '<p class="muted">Chưa có tiến trình.</p>'}
+
+  <p class="foot">— EduBridge · Xem giáo án Word trên web (mẫu Công văn 5512) —</p>
+</article>
+</body>
+</html>
+"""
+
+
 def build_rich_docx_bytes(lesson: dict) -> bytes:
+    if _is_cv5512_lesson(lesson):
+        return _build_cv5512_docx_bytes(lesson)
     if _is_clil_lesson(lesson):
         return _build_edubridge_clil_docx_bytes(lesson)
     from docx import Document

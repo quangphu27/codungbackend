@@ -405,8 +405,25 @@ def _subject_gdpt_materials(profile: str, subject: str) -> list[str]:
 
 def _enforce_gdpt_lesson_quality(out: dict, fb: dict, grade: str, subject: str, topic: str) -> dict:
     """Sau AI: luôn đúng 4 hoạt động, đúng môn, không slogan lạ."""
+    if out.get("lesson_format") == "cv5512" or (
+        isinstance(out.get("activities"), list)
+        and out.get("activities")
+        and isinstance(out["activities"][0], dict)
+        and (out["activities"][0].get("steps") or out["activities"][0].get("product") is not None)
+        and out.get("lesson_format") != "edubridge_clil"
+    ):
+        from app.services.studio_lesson_5512 import normalize_cv5512_lesson
+        out = normalize_cv5512_lesson(out, fb)
+        profile = _subject_profile_key(subject, topic)
+        if not out.get("materials"):
+            out["materials"] = _subject_gdpt_materials(profile, subject)
+        out["subject"] = subject
+        out["topic"] = topic
+        out["grade"] = grade
+        return out
     if out.get("lesson_format") == "edubridge_clil" or (
         isinstance(out.get("activities"), list) and len(out.get("activities") or []) >= 3
+        and out.get("lesson_format") == "edubridge_clil"
     ):
         from app.services.studio_lesson_clil import normalize_edubridge_clil_lesson
         out = normalize_edubridge_clil_lesson(out, fb)
@@ -2170,33 +2187,55 @@ def generate_lesson_draft(
     class_size: str = "",
     equipment: str = "",
     duration_minutes: int = 45,
+    periods: int = 1,
+    school: str = "",
+    teacher_name: str = "",
+    department: str = "",
 ) -> dict:
-    from app.services.studio_lesson_clil import (
-        SYSTEM_LESSON_CLIL,
-        lesson_clil_compact_prompt,
-        lesson_clil_user_prompt,
+    from app.services.studio_lesson_5512 import (
+        SYSTEM_LESSON_5512,
+        fallback_lesson_5512,
+        lesson_5512_compact_prompt,
+        lesson_5512_user_prompt,
     )
 
-    language = "en"
+    language = "vi"
     duration_minutes = max(35, min(int(duration_minutes or 45), 90))
-    level_lines = (
-        f"- Trình độ tiếng Anh GV (giả định nếu chưa xác nhận): {teacher_english_level}\n"
-        f"- Trình độ tiếng Anh HS: {student_english_level}\n"
-        f"- Sĩ số: {class_size.strip() or '(chưa nhập — AI giả định ~35)'}\n"
-        f"- Thiết bị: {equipment.strip() or '(máy chiếu, bảng, SGK)'}\n"
-        f"- Thời lượng tiết: {duration_minutes} phút\n"
+    periods = max(1, min(int(periods or 1), 10))
+    school = (school or "").strip()
+    teacher_name = (teacher_name or "").strip()
+    department = (department or "").strip()
+    profile = _subject_profile_key(subject, topic)
+    header_lines = (
+        f"- Mẫu: Phụ lục IV, Công văn 5512/BGDĐT-GDTrH\n"
+        f"- Trường: {school or '(chưa nhập)'}\n"
+        f"- Tổ: {department or '(chưa nhập)'}\n"
+        f"- Giáo viên: {teacher_name or '(chưa nhập)'}\n"
+        f"- Số tiết: {periods}; Thời lượng tham chiếu: {duration_minutes} phút/tiết\n"
+        f"- Thiết bị gợi ý: {equipment.strip() or '(máy chiếu, bảng, SGK)'}\n"
     )
     brief = _teacher_brief(
         grade=grade, subject=subject, topic=topic, language=language,
         description=description, extra_requirements=extra_requirements,
         theme_color=theme_color, theme_accent=theme_accent,
-        extra_lines=level_lines,
+        extra_lines=header_lines,
     )
 
     def _finish(data: dict | None, source: str | None) -> dict:
-        fb = _fallback_lesson(grade, subject, topic, language, description)
+        fb = fallback_lesson_5512(
+            grade, subject, topic,
+            description=description,
+            periods=periods,
+            duration_minutes=duration_minutes,
+            school=school,
+            teacher_name=teacher_name,
+            department=department,
+            materials=_subject_gdpt_materials(profile, subject),
+        )
         if data:
-            out = _scrub_generic_lesson(_merge_ai_json(fb, data), fb)
+            merged = _merge_ai_json(fb, data)
+            merged["lesson_format"] = "cv5512"
+            out = _scrub_generic_lesson(merged, fb)
             out["source"] = source or "gemini"
         else:
             out = fb
@@ -2206,6 +2245,10 @@ def generate_lesson_draft(
         out["topic"] = topic
         out["description"] = out.get("description") or description
         out["duration_minutes"] = _as_int(out.get("duration_minutes"), duration_minutes)
+        out["periods"] = _as_int(out.get("periods"), periods)
+        out["school"] = out.get("school") or school
+        out["teacher_name"] = out.get("teacher_name") or teacher_name
+        out["department"] = out.get("department") or department
         out["language"] = language
         out["teacher_english_level"] = teacher_english_level
         out["student_english_level"] = student_english_level
@@ -2216,31 +2259,29 @@ def generate_lesson_draft(
         return _json_safe(out)
 
     teach = _teaching_content_rules(grade, subject, topic)
-    profile = _subject_profile_key(subject, topic)
-    prompt = lesson_clil_user_prompt(
+    prompt = lesson_5512_user_prompt(
         brief=brief,
         teach=teach,
         subject=subject,
         grade=grade,
         topic=topic,
-        profile=profile,
-        teacher_english_level=teacher_english_level,
-        student_english_level=student_english_level,
-        class_size=class_size,
-        equipment=equipment,
+        periods=periods,
         duration_minutes=duration_minutes,
+        school=school,
+        teacher_name=teacher_name,
+        department=department,
         has_book_reference=bool(book_reference),
     )
-    compact = lesson_clil_compact_prompt(subject, topic, grade, duration_minutes)
+    compact = lesson_5512_compact_prompt(subject, topic, grade, periods)
     try:
         if light:
             data, source = _ask_studio_json(
-                compact, SYSTEM_LESSON_CLIL, max_tokens=3072, timeout=45, compact_prompt=compact,
+                compact, SYSTEM_LESSON_5512, max_tokens=3072, timeout=45, compact_prompt=compact,
                 book_reference=book_reference,
             )
         else:
             data, source = _ask_studio_json(
-                prompt, SYSTEM_LESSON_CLIL, max_tokens=8192, timeout=90, compact_prompt=compact,
+                prompt, SYSTEM_LESSON_5512, max_tokens=8192, timeout=90, compact_prompt=compact,
                 book_reference=book_reference,
             )
         return _finish(data, source)
@@ -2248,7 +2289,7 @@ def generate_lesson_draft(
         current_app.logger.exception("generate_lesson_draft failed")
         try:
             data, source = _ask_studio_json(
-                compact, SYSTEM_LESSON_CLIL, max_tokens=4096, timeout=60, compact_prompt=compact,
+                compact, SYSTEM_LESSON_5512, max_tokens=4096, timeout=60, compact_prompt=compact,
                 book_reference=book_reference,
             )
             return _finish(data, source)
@@ -2266,6 +2307,40 @@ def _quiz_ai_fail_message() -> str:
     return "AI không tạo được đề. Thử lại sau."
 
 
+def _expand_quiz_types(quiz_type_counts: dict | None, quiz_types: list | None, num_questions: int) -> tuple[list, list, dict, str]:
+    """Trả về (types_unique, types_expanded, counts, dist_text)."""
+    order = ("multiple_choice", "true_false", "fill_blank", "essay")
+    counts = {k: 0 for k in order}
+    if isinstance(quiz_type_counts, dict):
+        for k in order:
+            try:
+                counts[k] = max(0, min(15, int(quiz_type_counts.get(k, 0) or 0)))
+            except (TypeError, ValueError):
+                counts[k] = 0
+    total = sum(counts.values())
+    if total <= 0:
+        types = list(quiz_types or ["multiple_choice"]) or ["multiple_choice"]
+        nq = max(1, min(int(num_questions or 10), 20))
+        base, rem = divmod(nq, len(types))
+        for i, t in enumerate(types):
+            if t in counts:
+                counts[t] = base + (1 if i < rem else 0)
+        total = sum(counts.values()) or nq
+    if total > 20:
+        left = 20
+        for k in order:
+            take = min(counts[k], left)
+            counts[k] = take
+            left -= take
+        total = 20
+    types_unique = [k for k in order if counts[k] > 0] or ["multiple_choice"]
+    types_expanded = []
+    for k in order:
+        types_expanded.extend([k] * counts[k])
+    dist_text = ", ".join(f"{k}={counts[k]}" for k in order if counts[k] > 0)
+    return types_unique, types_expanded, counts, dist_text
+
+
 def generate_quiz_draft(
     grade: str,
     subject: str,
@@ -2276,6 +2351,7 @@ def generate_quiz_draft(
     description: str = "",
     extra_requirements: str = "",
     quiz_types: list | None = None,
+    quiz_type_counts: dict | None = None,
     quiz_requirements: str = "",
     theme_color: str = "#0F2744",
     theme_accent: str = "#F39C4A",
@@ -2283,8 +2359,10 @@ def generate_quiz_draft(
     book_reference: dict | None = None,
 ) -> dict:
     language = "en"
-    num_questions = max(3, min(int(num_questions or 10), 20))
-    types = quiz_types or ["multiple_choice"]
+    types, types_expanded, counts, dist_text = _expand_quiz_types(
+        quiz_type_counts, quiz_types, num_questions,
+    )
+    num_questions = len(types_expanded) or max(1, min(int(num_questions or 10), 20))
     types_text = ", ".join(types)
     brief = _teacher_brief(
         grade=grade, subject=subject, topic=topic, language=language,
@@ -2293,7 +2371,8 @@ def generate_quiz_draft(
         extra_lines=(
             f"- Yêu cầu đề: {quiz_requirements or '(không)'}\n"
             f"- Loại câu: {types_text}\n"
-            f"- Số câu: {num_questions}; Độ khó: {difficulty}"
+            f"- Phân bổ số câu: {dist_text}\n"
+            f"- Tổng số câu: {num_questions}; Độ khó: {difficulty}"
         ),
     )
     lang_rule = (
@@ -2328,7 +2407,7 @@ def generate_quiz_draft(
 
 This is a GRADED EXAM paper for {subject} / {topic} (GDPT 2018) — real subject knowledge and terminology.
 NOT an ice-breaker, NOT experiential-learning filler unless subject is Hoạt động trải nghiệm.
-Write {num_questions} REAL questions. JSON only:
+Write exactly {num_questions} REAL questions with this EXACT distribution: {dist_text}. JSON only:
 {{
   "title": "Practice: {topic}",
   "grade": "{grade}",
@@ -2340,8 +2419,8 @@ Write {num_questions} REAL questions. JSON only:
 }}
 
 Lớp: {grade}; Môn: {subject}; Chủ đề: {topic}.
-Số câu: {num_questions}; Độ khó: {difficulty}.
-Loại câu BẮT BUỘC dùng (phân bổ xen kẽ): {types_text}.
+Tổng số câu: {num_questions}; Độ khó: {difficulty}.
+Phân bổ BẮT BUỘC đúng số câu từng loại: {dist_text}.
 - multiple_choice: 4 lựa chọn A–D, each option is a real answer (formula/number/fact), correct_answer khớp 1 option.
 - true_false: options ["True","False"].
 - fill_blank: the computed missing result.
@@ -2365,12 +2444,13 @@ Return JSON only.
     )
 
     def _bank_quiz():
-        fb = _fallback_quiz(grade, subject, topic, num_questions, types, language)
+        fb = _fallback_quiz(grade, subject, topic, num_questions, types_expanded or types, language)
         fb["questions"] = _complete_quiz_questions(
-            fb.get("questions"), grade, subject, topic, num_questions, types,
+            fb.get("questions"), grade, subject, topic, num_questions, types_expanded or types,
         )
         fb["source"] = "practice"
         fb["quiz_types"] = types
+        fb["quiz_type_counts"] = counts
         fb["theme_color"] = theme_color
         fb["theme_accent"] = theme_accent
         fb.pop("note", None)
@@ -2378,7 +2458,8 @@ Return JSON only.
 
     try:
         compact_quiz = (
-            f"{brief}\nJSON exam on \"{topic}\", {min(num_questions, 10)} English questions, types {types_text}. "
+            f"{brief}\nJSON exam on \"{topic}\", exactly {num_questions} English questions, "
+            f"distribution {dist_text}. "
             "Facts only (people, events, form). No classroom-behaviour fillers. Mix True/False. "
             "fill_blank and essay: options []. Complete JSON.\n"
             '{"title":"...","questions":[{"question_text":"...","question_type":"multiple_choice","options":["A. ...","B. ...","C. ...","D. ..."],"correct_answer":"A. ...","points":1}]}'
@@ -2393,9 +2474,9 @@ Return JSON only.
         )
         raw = (data or {}).get("questions") if data else []
         questions = _complete_quiz_questions(
-            raw, grade, subject, topic, num_questions, types,
+            raw, grade, subject, topic, num_questions, types_expanded or types,
         )
-        if len(questions) < max(3, min(num_questions, 4)):
+        if len(questions) < max(1, min(num_questions, 4)):
             return _bank_quiz()
         data = data or {}
         data["questions"] = questions
@@ -2406,6 +2487,7 @@ Return JSON only.
         data.setdefault("description", description)
         data["language"] = language
         data["quiz_types"] = types
+        data["quiz_type_counts"] = counts
         data["theme_color"] = theme_color
         data["theme_accent"] = theme_accent
         data.pop("note", None)
@@ -3314,6 +3396,11 @@ def generate_worksheet_draft(
 def build_docx_bytes(lesson: dict) -> bytes:
     from app.services.docx_builder import build_rich_docx_bytes
     return build_rich_docx_bytes(lesson)
+
+
+def build_lesson_preview_html(lesson: dict) -> str:
+    from app.services.docx_builder import build_lesson_preview_html as _html
+    return _html(lesson)
 
 
 def worksheet_student_docx_bytes(worksheet: dict) -> bytes:

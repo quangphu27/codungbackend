@@ -23,11 +23,14 @@ def _safe_download_name(raw: str, fallback: str, ext: str) -> str:
     return text[:80]
 
 
+_QUIZ_TYPE_ORDER = ("multiple_choice", "true_false", "fill_blank", "essay")
+
+
 def _quiz_types(data: dict) -> list:
     raw = data.get("quiz_types") or data.get("question_types") or []
     if isinstance(raw, str):
         raw = [x.strip() for x in raw.replace(";", ",").split(",") if x.strip()]
-    allowed = {"multiple_choice", "true_false", "fill_blank", "essay"}
+    allowed = set(_QUIZ_TYPE_ORDER)
     alias = {
         "mcq": "multiple_choice",
         "trac nghiem": "multiple_choice",
@@ -64,6 +67,32 @@ def _int(val, default: int, lo: int, hi: int) -> int:
     return max(lo, min(n, hi))
 
 
+def _resolve_quiz_counts(data: dict) -> tuple[dict, list, int]:
+    """Trả về (counts theo loại, types unique, tổng số câu)."""
+    raw = data.get("quiz_type_counts") or data.get("question_type_counts") or {}
+    counts = {k: 0 for k in _QUIZ_TYPE_ORDER}
+    if isinstance(raw, dict):
+        for k in _QUIZ_TYPE_ORDER:
+            counts[k] = _int(raw.get(k, 0), 0, 0, 15)
+    total = sum(counts.values())
+    if total <= 0:
+        types = _quiz_types(data)
+        nq = _int(data.get("num_questions", 10), 10, 1, 20)
+        base, rem = divmod(nq, len(types))
+        for i, t in enumerate(types):
+            counts[t] = base + (1 if i < rem else 0)
+        total = sum(counts.values())
+    if total > 20:
+        left = 20
+        for k in _QUIZ_TYPE_ORDER:
+            take = min(counts[k], left)
+            counts[k] = take
+            left -= take
+        total = 20
+    types = [k for k in _QUIZ_TYPE_ORDER if counts[k] > 0] or ["multiple_choice"]
+    return counts, types, total
+
+
 def _book_reference_from_body(data: dict) -> dict | None:
     br = data.get("book_reference")
     if not isinstance(br, dict):
@@ -91,6 +120,7 @@ def _book_reference_from_body(data: dict) -> dict | None:
 
 def _base_payload():
     data = request.get_json() or {}
+    quiz_counts, quiz_types, num_questions = _resolve_quiz_counts(data)
     return {
         "grade": _text(data.get("grade"), "Lớp 6") or "Lớp 6",
         "subject": _text(data.get("subject"), "Ngữ văn") or "Ngữ văn",
@@ -101,9 +131,10 @@ def _base_payload():
         "extra_requirements": _text(data.get("extra_requirements") or data.get("requirements")),
         "theme_color": _text(data.get("theme_color") or data.get("primary_color"), "#0F2744") or "#0F2744",
         "theme_accent": _text(data.get("theme_accent") or data.get("accent_color"), "#F39C4A") or "#F39C4A",
-        "quiz_types": _quiz_types(data),
+        "quiz_types": quiz_types,
+        "quiz_type_counts": quiz_counts,
         "quiz_requirements": _text(data.get("quiz_requirements")),
-        "num_questions": _int(data.get("num_questions", 10), 10, 4, 20),
+        "num_questions": num_questions,
         "difficulty": _text(data.get("difficulty"), "mixed") or "mixed",
         "slide_count": _int(data.get("slide_count", 10), 10, 6, 20),
         "lesson": data.get("lesson") if isinstance(data.get("lesson"), dict) else None,
@@ -117,6 +148,10 @@ def _base_payload():
         "class_size": _text(data.get("class_size")),
         "equipment": _text(data.get("equipment")),
         "duration_minutes": _int(data.get("duration_minutes", 45), 45, 35, 90),
+        "periods": _int(data.get("periods", 1), 1, 1, 10),
+        "school": _text(data.get("school") or data.get("truong")),
+        "teacher_name": _text(data.get("teacher_name") or data.get("giao_vien")),
+        "department": _text(data.get("department") or data.get("to") or data.get("to_chuyen_mon")),
         "presentation_language": _text(data.get("presentation_language"), "english") or "english",
         "pptx_detail": _text(data.get("pptx_detail"), "balanced") or "balanced",
         "worksheet_purpose": _text(data.get("worksheet_purpose"), "explore") or "explore",
@@ -320,12 +355,22 @@ def generate_lesson():
             class_size=payload.get("class_size") or "",
             equipment=payload.get("equipment") or "",
             duration_minutes=payload.get("duration_minutes"),
+            periods=payload.get("periods") or 1,
+            school=payload.get("school") or "",
+            teacher_name=payload.get("teacher_name") or "",
+            department=payload.get("department") or "",
         )
 
     def _fallback_lesson():
-        lesson = studio_service._fallback_lesson(
+        from app.services.studio_lesson_5512 import fallback_lesson_5512
+        lesson = fallback_lesson_5512(
             payload["grade"], payload["subject"], payload["topic"],
-            "bilingual", payload["description"],
+            description=payload["description"],
+            periods=payload.get("periods") or 1,
+            duration_minutes=payload.get("duration_minutes") or 45,
+            school=payload.get("school") or "",
+            teacher_name=payload.get("teacher_name") or "",
+            department=payload.get("department") or "",
         )
         lesson["source"] = "template"
         lesson.pop("note", None)
@@ -369,6 +414,7 @@ def generate_quiz():
             description=payload["description"],
             extra_requirements=payload["extra_requirements"],
             quiz_types=payload["quiz_types"],
+            quiz_type_counts=payload.get("quiz_type_counts"),
             quiz_requirements=payload["quiz_requirements"],
             theme_color=payload["theme_color"],
             theme_accent=payload["theme_accent"],
@@ -377,9 +423,13 @@ def generate_quiz():
         )
 
     def _fallback_quiz():
+        counts = payload.get("quiz_type_counts") or {}
+        expanded = []
+        for k in _QUIZ_TYPE_ORDER:
+            expanded.extend([k] * int(counts.get(k) or 0))
         quiz = studio_service._fallback_quiz(
             payload["grade"], payload["subject"], payload["topic"],
-            payload["num_questions"], payload["quiz_types"], "en",
+            payload["num_questions"], expanded or payload["quiz_types"], "en",
         )
         quiz["source"] = "practice"
         quiz.pop("note", None)
@@ -753,6 +803,23 @@ def save_eight_step():
         "edit_path": f"/teacher/lessons/{lesson_id}/edit",
         "view_path": f"/lessons/{lesson_id}",
     }), 201
+
+
+@studio_bp.route("/preview/lesson-html", methods=["POST"])
+@jwt_required()
+@teacher_required
+def preview_lesson_html():
+    """Xem giáo án dạng Word trên web (HTML cùng bố cục mẫu 5512)."""
+    payload = _base_payload()
+    lesson = payload.get("lesson")
+    if not lesson:
+        return jsonify({"message": "Thiếu nội dung giáo án (lesson)"}), 400
+    html = studio_service.build_lesson_preview_html(lesson)
+    return jsonify({
+        "html": html,
+        "title": lesson.get("title_vi") or lesson.get("topic") or "Kế hoạch bài dạy",
+        "lesson_format": lesson.get("lesson_format") or "cv5512",
+    })
 
 
 @studio_bp.route("/export/docx", methods=["POST"])
