@@ -82,8 +82,20 @@ def create_app(config_class=Config):
         return jsonify({"message": "Lỗi máy chủ nội bộ"}), 500
 
     def _apply_cors(resp):
+        import re
+
         origin = (request.headers.get("Origin") or "").rstrip("/")
         allowed = {str(o).rstrip("/") for o in (app.config.get("CORS_ORIGINS") or [])}
+        if (
+            origin
+            and origin not in allowed
+            and app.debug
+            and re.match(
+                r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})(:\d+)?$",
+                origin,
+            )
+        ):
+            allowed.add(origin)
         if origin and origin in allowed:
             requested = request.headers.get("Access-Control-Request-Headers") or ""
             allow_headers = ", ".join(sorted({
