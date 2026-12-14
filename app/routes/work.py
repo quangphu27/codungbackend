@@ -12,12 +12,17 @@ work_bp = Blueprint("work", __name__)
 WORK_TYPES = ("quiz_attempt", "practice", "journal")
 
 SECTION_META = [
+    # GDPT 2018 — 4 bước
+    {"key": "opening", "label": "Mở đầu", "icon": "1"},
+    {"key": "knowledge", "label": "Hình thành kiến thức", "icon": "2"},
+    {"key": "practice", "label": "Luyện tập", "icon": "3"},
+    {"key": "application", "label": "Vận dụng", "icon": "4"},
+    # Bài học cũ — 8 bước
     {"key": "warm_up", "label": "Khởi động", "icon": "💬"},
     {"key": "vocabulary", "label": "Từ vựng", "icon": "🔤"},
     {"key": "reading", "label": "Đọc hiểu", "icon": "📖"},
     {"key": "video", "label": "Video", "icon": "🎬"},
     {"key": "interactive", "label": "Tương tác", "icon": "🧩"},
-    {"key": "practice", "label": "Thực hành", "icon": "✍️"},
     {"key": "reflection", "label": "Phản ánh", "icon": "📔"},
     {"key": "quiz", "label": "Kiểm tra", "icon": "✅"},
 ]
@@ -249,9 +254,22 @@ def _section_work_row(db, student_id, lesson_id, section_type, section):
         "section_type": section_type,
     })
 
-    if section_type in ("warm_up", "reading", "vocabulary", "video", "interactive") and sw:
+    gdpt_types = ("opening", "knowledge", "application")
+    content = (section or {}).get("content") if isinstance(section, dict) else {}
+    content = content if isinstance(content, dict) else {}
+    is_gdpt_practice = section_type == "practice" and (
+        "activities" in content or "selected_forms" in content or "org_steps" in content
+    )
+
+    if section_type in ("warm_up", "reading", "vocabulary", "video", "interactive", *gdpt_types) and sw:
         row["status"] = "completed" if sw.get("completed") else "in_progress"
         row["work"] = serialize_doc(sw)
+        return row
+
+    if is_gdpt_practice:
+        if sw:
+            row["status"] = "completed" if sw.get("completed") else "in_progress"
+            row["work"] = serialize_doc(sw)
         return row
 
     if section_type == "practice":

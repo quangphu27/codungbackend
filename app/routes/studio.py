@@ -651,7 +651,7 @@ def generate_eight_step():
 @teacher_required
 def save_eight_step():
     """Lưu bài học 8 bước (bản nháp) giống /teacher/lessons — có thể sửa tiếp."""
-    from app.routes.lessons import SECTION_TYPES
+    from app.routes.lessons import LEGACY_SECTION_TYPES
     from app.routes.quizzes import _replace_lesson_quiz, normalize_quiz_questions
 
     data = request.get_json() or {}
@@ -724,7 +724,7 @@ def save_eight_step():
         "quiz": {},
     }
     section_ids = {}
-    for i, section_type in enumerate(SECTION_TYPES):
+    for i, section_type in enumerate(LEGACY_SECTION_TYPES):
         content = section_content.get(section_type) or {}
         filled = bool(content) and any(v not in (None, "", [], {}) for v in (content.values() if isinstance(content, dict) else [content]))
         if section_type in ("vocabulary", "quiz"):

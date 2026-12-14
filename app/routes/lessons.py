@@ -9,7 +9,23 @@ from app.routes.work import lesson_progress_summary, student_lesson_ids
 
 lessons_bp = Blueprint("lessons", __name__)
 
+# Bài học mới: 4 bước GDPT 2018
 SECTION_TYPES = [
+    "opening",
+    "knowledge",
+    "practice",
+    "application",
+]
+
+SECTION_TITLES = {
+    "opening": "Mở đầu",
+    "knowledge": "Hình thành kiến thức",
+    "practice": "Luyện tập",
+    "application": "Vận dụng",
+}
+
+# Bài học cũ (8 bước) — dùng cho save-eight-step / tương thích
+LEGACY_SECTION_TYPES = [
     "warm_up", "vocabulary", "reading", "video",
     "interactive", "practice", "reflection", "quiz",
 ]
@@ -268,7 +284,7 @@ def create_lesson():
         db.lesson_sections.insert_one({
             "lesson_id": lesson_id,
             "section_type": section_type,
-            "title": section_type.replace("_", " ").title(),
+            "title": SECTION_TITLES.get(section_type) or section_type.replace("_", " ").title(),
             "content": {},
             "order": i + 1,
             "status": "empty",
